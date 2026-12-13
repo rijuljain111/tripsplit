@@ -52,6 +52,7 @@ export interface AutoOffsetPair {
 export interface PersonAuditEntry {
   roundNumber: number;
   expense: ExpenseRow;
+  isAdvance: boolean;
   paidOutOfPocket: number;
   perPersonShare: number;
   roundEffect: number;
@@ -65,10 +66,22 @@ export interface PersonSummary {
   name: string;
   totalPaidOutOfPocket: number;
   totalChargedShare: number;
+  advancesGiven: number;
+  advancesReceived: number;
   settlementsPaid: number;
   settlementsReceived: number;
   netBalance: number;
   auditHistory: PersonAuditEntry[];
+}
+
+export interface AdvancePairSummary {
+  from: string;
+  to: string;
+  advanceGiven: number;
+  billsCutByReceiver: number;
+  billsOwedByReceiver: number;
+  netSettled: number;
+  remainingBalance: number;
 }
 
 export interface TripComputation {
@@ -80,6 +93,8 @@ export interface TripComputation {
   summariesByPerson: Record<string, PersonSummary>;
   pairwiseTransfers: SettlementTransfer[];
   autoOffsetPairs: AutoOffsetPair[];
+  advancePairs: AdvancePairSummary[];
+  hasAnyAdvances: boolean;
   settlements: SettlementTransfer[];
   isAllSettled: boolean;
 }

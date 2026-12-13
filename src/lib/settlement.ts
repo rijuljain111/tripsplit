@@ -1,5 +1,6 @@
 import {
   CORE_MEMBERS,
+  type AdvancePairSummary,
   type AutoOffsetPair,
   type ExpenseRow,
   type PersonAuditEntry,
@@ -7,6 +8,27 @@ import {
   type SettlementTransfer,
   type TripComputation,
 } from "@/types/tripsplit";
+
+/**
+ * Identifies pre-trip advance / deposit transfers stored using `is_settlement: true`
+ * and `"Advance"` / `"Advance: ..."` description, preserving existing DB schema & RLS.
+ */
+export function isAdvanceRow(
+  exp: Pick<ExpenseRow, "is_settlement" | "description">
+): boolean {
+  if (!exp.is_settlement) return false;
+  const desc = (exp.description || "").trim();
+  return desc === "Advance" || desc.startsWith("Advance:");
+}
+
+export function getAdvanceNote(description: string): string | null {
+  const desc = (description || "").trim();
+  if (desc.startsWith("Advance:")) {
+    const rest = desc.slice("Advance:".length).trim();
+    return rest || null;
+  }
+  return null;
+}
 
 export function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -58,8 +80,28 @@ function buildOffsetNote(
   before: number,
   effect: number,
   after: number,
-  isSettlement: boolean
+  isSettlement: boolean,
+  isAdvance = false,
+  counterparty = ""
 ): string | null {
+  if (isAdvance) {
+    if (effect > 0.01) {
+      if (before < -0.01 && Math.abs(after) <= 0.01) {
+        return `Advance cleared ${formatRupees(Math.abs(before))} owed → ₹0`;
+      }
+      if (before < -0.01 && after > 0.01) {
+        return `Cleared ${formatRupees(Math.abs(before))} owed + ${formatRupees(after)} advance left`;
+      }
+      if (before < -0.01 && after < -0.01) {
+        return `Reduced owed debt by ${formatRupees(effect)}`;
+      }
+      return `Advance paid${counterparty ? ` to ${counterparty}` : ""}: ${formatRupees(effect)}`;
+    }
+    if (effect < -0.01) {
+      return `Advance held${counterparty ? ` from ${counterparty}` : ""}: ${formatRupees(Math.abs(effect))}`;
+    }
+    return null;
+  }
   if (isSettlement) {
     return Math.abs(after) <= 0.01 ? "Settled balance to ₹0" : null;
   }
@@ -75,6 +117,9 @@ function buildOffsetNote(
   if (before > 0.01 && effect < -0.01) {
     if (Math.abs(after) <= 0.01) {
       return `Auto-offset used +${formatRupees(before)} credit → ₹0`;
+    }
+    if (after > 0.01) {
+      return `Cut ${formatRupees(Math.abs(effect))} from credit → ${formatRupees(after)} left`;
     }
     if (after < -0.01) {
       return `Used +${formatRupees(before)} credit; now owe ${formatRupees(Math.abs(after))}`;
@@ -109,6 +154,8 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
       name,
       totalPaidOutOfPocket: 0,
       totalChargedShare: 0,
+      advancesGiven: 0,
+      advancesReceived: 0,
       settlementsPaid: 0,
       settlementsReceived: 0,
       netBalance: 0,
@@ -123,12 +170,18 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
   // Track exact pairwise raw debts (pairLedger[A][B] > 0 means A owes B before cross-person simplification)
   const pairLedger: Record<string, Record<string, number>> = {};
   const pairDirectedVolume: Record<string, Record<string, number>> = {};
+  const pairAdvanceVolume: Record<string, Record<string, number>> = {};
+  const pairSettleVolume: Record<string, Record<string, number>> = {};
   for (const a of allPeople) {
     pairLedger[a] = {};
     pairDirectedVolume[a] = {};
+    pairAdvanceVolume[a] = {};
+    pairSettleVolume[a] = {};
     for (const b of allPeople) {
       pairLedger[a][b] = 0;
       pairDirectedVolume[a][b] = 0;
+      pairAdvanceVolume[a][b] = 0;
+      pairSettleVolume[a][b] = 0;
     }
   }
 
@@ -144,16 +197,28 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
       const recipient = participants[0];
       const settleAmt = round2(Number(exp.amount) || 0);
       if (settleAmt <= 0 || recipient === paidBy) return;
+      const advance = isAdvanceRow(exp);
 
       if (pairLedger[paidBy] && pairLedger[recipient]) {
         const beforeOwed = round2(pairLedger[paidBy][recipient] || 0);
-        if (settleAmt - beforeOwed > 0.01) {
+        // Only post-trip cross-debt settlements trigger Minimum UPI override;
+        // pre-trip advances intentionally leave negative pair balance so future bills cut from them directly.
+        if (!advance && settleAmt - beforeOwed > 0.01) {
           hasLumpSumOvershoot = true;
         }
         pairLedger[paidBy][recipient] = round2(beforeOwed - settleAmt);
         pairLedger[recipient][paidBy] = round2(
           (pairLedger[recipient][paidBy] || 0) + settleAmt
         );
+        if (advance) {
+          pairAdvanceVolume[paidBy][recipient] = round2(
+            (pairAdvanceVolume[paidBy][recipient] || 0) + settleAmt
+          );
+        } else {
+          pairSettleVolume[paidBy][recipient] = round2(
+            (pairSettleVolume[paidBy][recipient] || 0) + settleAmt
+          );
+        }
       }
 
       const payerSummary = summariesByPerson[paidBy];
@@ -161,39 +226,67 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
       if (payerSummary) {
         const before = round2(payerSummary.netBalance);
         const after = round2(before + settleAmt);
-        payerSummary.settlementsPaid = round2(
-          payerSummary.settlementsPaid + settleAmt
-        );
+        if (advance) {
+          payerSummary.advancesGiven = round2(
+            payerSummary.advancesGiven + settleAmt
+          );
+        } else {
+          payerSummary.settlementsPaid = round2(
+            payerSummary.settlementsPaid + settleAmt
+          );
+        }
         payerSummary.netBalance = after;
         payerSummary.auditHistory.push({
           roundNumber,
           expense: exp,
+          isAdvance: advance,
           paidOutOfPocket: settleAmt,
           perPersonShare: 0,
           roundEffect: settleAmt,
           beforeBalance: before,
           afterBalance: after,
           surplusGenerated: 0,
-          autoOffsetNote: buildOffsetNote(before, settleAmt, after, true),
+          autoOffsetNote: buildOffsetNote(
+            before,
+            settleAmt,
+            after,
+            true,
+            advance,
+            recipient
+          ),
         });
       }
       if (recSummary) {
         const before = round2(recSummary.netBalance);
         const after = round2(before - settleAmt);
-        recSummary.settlementsReceived = round2(
-          recSummary.settlementsReceived + settleAmt
-        );
+        if (advance) {
+          recSummary.advancesReceived = round2(
+            recSummary.advancesReceived + settleAmt
+          );
+        } else {
+          recSummary.settlementsReceived = round2(
+            recSummary.settlementsReceived + settleAmt
+          );
+        }
         recSummary.netBalance = after;
         recSummary.auditHistory.push({
           roundNumber,
           expense: exp,
+          isAdvance: advance,
           paidOutOfPocket: 0,
           perPersonShare: settleAmt,
           roundEffect: -settleAmt,
           beforeBalance: before,
           afterBalance: after,
           surplusGenerated: 0,
-          autoOffsetNote: buildOffsetNote(before, -settleAmt, after, true),
+          autoOffsetNote: buildOffsetNote(
+            before,
+            -settleAmt,
+            after,
+            true,
+            advance,
+            paidBy
+          ),
         });
       }
       return;
@@ -250,6 +343,7 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
       const entry: PersonAuditEntry = {
         roundNumber,
         expense: exp,
+        isAdvance: false,
         paidOutOfPocket: paidReal,
         perPersonShare: share,
         roundEffect,
@@ -262,9 +356,10 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
     }
   });
 
-  // Extract direct pairwise debts and mutual auto-canceled pairs
+  // Extract direct pairwise debts, mutual auto-canceled pairs, and pre-trip advances
   const rawPairwiseTransfers: SettlementTransfer[] = [];
   const autoOffsetPairs: AutoOffsetPair[] = [];
+  const advancePairs: AdvancePairSummary[] = [];
 
   for (let i = 0; i < allPeople.length; i++) {
     for (let j = i + 1; j < allPeople.length; j++) {
@@ -279,6 +374,29 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
           personA: a,
           personB: b,
           canceledAmount: round2(Math.min(volAtoB, volBtoA)),
+        });
+      }
+
+      const advAtoB = round2(pairAdvanceVolume[a]?.[b] || 0);
+      const advBtoA = round2(pairAdvanceVolume[b]?.[a] || 0);
+      if (advAtoB > 0.01 || advBtoA > 0.01) {
+        const forward = advAtoB >= advBtoA;
+        const from = forward ? a : b;
+        const to = forward ? b : a;
+        const advanceGiven = round2(
+          forward ? advAtoB - advBtoA : advBtoA - advAtoB
+        );
+        advancePairs.push({
+          from,
+          to,
+          advanceGiven,
+          billsCutByReceiver: round2(pairDirectedVolume[from]?.[to] || 0),
+          billsOwedByReceiver: round2(pairDirectedVolume[to]?.[from] || 0),
+          netSettled: round2(
+            (pairSettleVolume[from]?.[to] || 0) -
+              (pairSettleVolume[to]?.[from] || 0)
+          ),
+          remainingBalance: round2(pairLedger[to]?.[from] || 0),
         });
       }
 
@@ -355,6 +473,8 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
     summariesByPerson,
     pairwiseTransfers,
     autoOffsetPairs,
+    advancePairs,
+    hasAnyAdvances: advancePairs.length > 0,
     settlements,
     isAllSettled,
   };

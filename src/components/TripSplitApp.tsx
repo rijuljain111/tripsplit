@@ -5,6 +5,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Coins,
+  HandCoins,
   History,
   IndianRupee,
   Lock,
@@ -24,6 +25,8 @@ import {
   computeSplitPreview,
   computeTripState,
   formatRupees,
+  getAdvanceNote,
+  isAdvanceRow,
   round2,
 } from "@/lib/settlement";
 import {
@@ -92,7 +95,8 @@ export default function TripSplitApp() {
     "pairwise" | "simplified"
   >("pairwise");
 
-  // Add Expense form state (Admin only)
+  // Add Expense / Advance form state (Admin only)
+  const [entryMode, setEntryMode] = useState<"expense" | "advance">("expense");
   const [description, setDescription] = useState<string>("");
   const [amountInput, setAmountInput] = useState<string>("");
   const [paidBy, setPaidBy] = useState<string>("Rijul");
@@ -102,6 +106,18 @@ export default function TripSplitApp() {
     DEFAULT_PRESETS[0].members
   );
   const [savingExpense, setSavingExpense] = useState<boolean>(false);
+
+  // Advance / Pre-Payment form state (Admin only)
+  const [advFrom, setAdvFrom] = useState<string>("Debajit");
+  const [useCustomAdvFrom, setUseCustomAdvFrom] = useState<boolean>(false);
+  const [customAdvFromName, setCustomAdvFromName] = useState<string>("");
+  const [advTo, setAdvTo] = useState<string>("Rijul");
+  const [useCustomAdvTo, setUseCustomAdvTo] = useState<boolean>(false);
+  const [customAdvToName, setCustomAdvToName] = useState<string>("");
+  const [advAmountInput, setAdvAmountInput] = useState<string>("");
+  const [advNote, setAdvNote] = useState<string>("");
+  const [savingAdvance, setSavingAdvance] = useState<boolean>(false);
+
   const [settlingKey, setSettlingKey] = useState<string | null>(null);
 
   // Admin Unlock Modal
@@ -265,6 +281,14 @@ export default function TripSplitApp() {
     }
     return paidBy;
   }, [useCustomPayer, customPayerName, paidBy]);
+
+  const effectiveAdvFrom = useMemo(() => {
+    return useCustomAdvFrom ? customAdvFromName.trim() : advFrom;
+  }, [useCustomAdvFrom, customAdvFromName, advFrom]);
+
+  const effectiveAdvTo = useMemo(() => {
+    return useCustomAdvTo ? customAdvToName.trim() : advTo;
+  }, [useCustomAdvTo, customAdvToName, advTo]);
 
   const livePreview = useMemo(() => {
     const parsedAmt = parseFloat(amountInput);
@@ -470,6 +494,72 @@ export default function TripSplitApp() {
     }
   }
 
+  async function handleAddAdvance(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin || savingAdvance) return;
+
+    const cleanFrom = effectiveAdvFrom.trim();
+    const cleanTo = effectiveAdvTo.trim();
+    const numericAmt = round2(parseFloat(advAmountInput));
+    const cleanNote = advNote.trim();
+
+    if (!cleanFrom) {
+      setBannerError("Select or enter which friend is paying the advance.");
+      return;
+    }
+    if (!cleanTo) {
+      setBannerError("Select or enter who is receiving the advance.");
+      return;
+    }
+    if (cleanFrom.toLowerCase() === cleanTo.toLowerCase()) {
+      setBannerError("Sender and receiver cannot be the same person.");
+      return;
+    }
+    if (!Number.isFinite(numericAmt) || numericAmt <= 0) {
+      setBannerError("Enter a valid advance amount greater than ₹0.");
+      return;
+    }
+
+    setBannerError(null);
+    setSavingAdvance(true);
+
+    try {
+      const supabase = getSupabaseClient();
+      const desc = cleanNote ? `Advance: ${cleanNote}` : "Advance";
+      const { error } = await supabase.from("expenses").insert({
+        description: desc,
+        amount: numericAmt,
+        paid_by: cleanFrom,
+        split_between: [cleanTo],
+        is_settlement: true,
+      });
+      if (error) throw new Error(error.message);
+
+      await loadPublicData();
+      setAdvAmountInput("");
+      setAdvNote("");
+      if (useCustomAdvFrom) {
+        setCustomAdvFromName("");
+        setUseCustomAdvFrom(false);
+        setAdvFrom("Debajit");
+      }
+      if (useCustomAdvTo) {
+        setCustomAdvToName("");
+        setUseCustomAdvTo(false);
+        setAdvTo("Rijul");
+      }
+      notify(
+        `Advance saved: ${cleanFrom} paid ${cleanTo} ${formatRupees(numericAmt)}`
+      );
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : "Could not save advance."
+      );
+    } finally {
+      setSavingAdvance(false);
+    }
+  }
+
   async function handleSettleTransfer(from: string, to: string, amount: number) {
     if (!isAdmin || settlingKey) return;
     const key = `${from}->${to}`;
@@ -499,11 +589,15 @@ export default function TripSplitApp() {
 
   async function handleDeleteExpense(exp: ExpenseRow) {
     if (!isAdmin) return;
-    const ok = window.confirm(
-      `Delete "${exp.description}" (${formatRupees(
-        exp.amount
-      )}) paid by ${exp.paid_by}? Any linked rounding surplus in your Savings Jar will also be removed automatically.`
-    );
+    const isAdv = isAdvanceRow(exp);
+    const promptMsg = isAdv
+      ? `Delete advance of ${formatRupees(exp.amount)} (${exp.paid_by} → ${
+          exp.split_between[0] || "?"
+        })? All balances will recalculate immediately.`
+      : `Delete "${exp.description}" (${formatRupees(
+          exp.amount
+        )}) paid by ${exp.paid_by}? Any linked rounding surplus in your Savings Jar will also be removed automatically.`;
+    const ok = window.confirm(promptMsg);
     if (!ok) return;
 
     setBannerError(null);
@@ -517,7 +611,7 @@ export default function TripSplitApp() {
       return;
     }
     await Promise.all([loadPublicData(), loadAdminSavings(session)]);
-    notify("Expense deleted.");
+    notify(isAdv ? "Advance removed." : "Expense deleted.");
   }
 
   async function handleSavePresets() {
@@ -648,11 +742,19 @@ export default function TripSplitApp() {
     );
   }, [tripState.allPeople, tripState.pairwiseTransfers]);
 
+  function isUnusedAdvanceTransfer(from: string, to: string): boolean {
+    return tripState.advancePairs.some(
+      (p) => p.from === to && p.to === from && p.remainingBalance > 0.01
+    );
+  }
+
   function renderTransferRow(
     tx: { from: string; to: string; amount: number },
     compact = false
   ) {
     const key = `${tx.from}->${tx.to}`;
+    const isAdvRefund =
+      settlementMode === "pairwise" && isUnusedAdvanceTransfer(tx.from, tx.to);
     return (
       <div
         key={key}
@@ -670,7 +772,9 @@ export default function TripSplitApp() {
           >
             {tx.from}
           </button>
-          <span className="text-xs text-slate-400">pays</span>
+          <span className="text-xs text-slate-400">
+            {isAdvRefund ? "holds / returns" : "pays"}
+          </span>
           <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
           <button
             type="button"
@@ -686,6 +790,11 @@ export default function TripSplitApp() {
           >
             {formatRupees(tx.amount)}
           </span>
+          {isAdvRefund && (
+            <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+              Unused Advance
+            </span>
+          )}
         </div>
 
         {isAdmin && (
@@ -697,7 +806,11 @@ export default function TripSplitApp() {
               compact ? "px-2.5 py-1 text-[11px]" : "px-3.5 py-1.5 text-xs"
             }`}
           >
-            {settlingKey === key ? "Settling..." : "Settle"}
+            {settlingKey === key
+              ? "Settling..."
+              : isAdvRefund
+              ? "Refund / Settle"
+              : "Settle"}
           </button>
         )}
       </div>
@@ -708,6 +821,145 @@ export default function TripSplitApp() {
     totalSavingsBalance >= 8 ? Math.floor(totalSavingsBalance / 8) : 0;
   const distributedJarTotal = perPersonRefundFromJar * 8;
   const leftoverJarRupees = round2(totalSavingsBalance - distributedJarTotal);
+
+  function renderAdvancePartyPicker(opts: {
+    label: string;
+    selected: string;
+    otherSelected: string;
+    onSelectMember: (member: string) => void;
+    useCustom: boolean;
+    onToggleCustom: () => void;
+    customValue: string;
+    onChangeCustom: (val: string) => void;
+    placeholder: string;
+    activeClass: string;
+  }) {
+    return (
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <label className="text-xs font-medium text-slate-400">
+            {opts.label}
+          </label>
+          <button
+            type="button"
+            onClick={opts.onToggleCustom}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-400 hover:text-sky-300"
+          >
+            <UserPlus className="h-3 w-3" />
+            {opts.useCustom ? "Choose from 8 friends" : "Other / Custom person"}
+          </button>
+        </div>
+
+        {opts.useCustom ? (
+          <input
+            type="text"
+            required
+            value={opts.customValue}
+            onChange={(e) => opts.onChangeCustom(e.target.value)}
+            placeholder={opts.placeholder}
+            className="w-full rounded-xl border border-amber-500/40 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+          />
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {CORE_MEMBERS.map((member) => {
+              const active = opts.selected === member;
+              const isOther = opts.otherSelected === member;
+              return (
+                <button
+                  key={member}
+                  type="button"
+                  onClick={() => opts.onSelectMember(member)}
+                  className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                    active
+                      ? opts.activeClass
+                      : isOther
+                      ? "border-slate-800/60 bg-slate-950/40 text-slate-500 hover:border-slate-700 hover:text-slate-300"
+                      : "border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700 hover:text-white"
+                  }`}
+                >
+                  {member}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderAdvancePairCard(pair: (typeof tripState.advancePairs)[number]) {
+    const remaining = pair.remainingBalance;
+    return (
+      <div
+        key={`${pair.from}->${pair.to}`}
+        className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/25 bg-slate-950/80 px-3.5 py-3"
+      >
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5 text-sm">
+            <button
+              type="button"
+              onClick={() => setActiveTab(pair.from)}
+              className="font-bold text-amber-300 hover:underline"
+            >
+              {pair.from}
+            </button>
+            <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
+            <button
+              type="button"
+              onClick={() => setActiveTab(pair.to)}
+              className="font-bold text-emerald-300 hover:underline"
+            >
+              {pair.to}
+            </button>
+            <span className="ml-1 rounded-md bg-slate-900 px-2 py-0.5 font-mono text-xs font-semibold text-white">
+              Advance: {formatRupees(pair.advanceGiven)}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-400">
+            <span>
+              Cut by {pair.to}&apos;s bills:{" "}
+              <strong className="font-mono text-slate-200">
+                {formatRupees(pair.billsCutByReceiver)}
+              </strong>
+            </span>
+            {pair.billsOwedByReceiver > 0.01 && (
+              <span>
+                &bull; {pair.to} owed {pair.from} bills:{" "}
+                <strong className="font-mono text-slate-200">
+                  +{formatRupees(pair.billsOwedByReceiver)}
+                </strong>
+              </span>
+            )}
+            {Math.abs(pair.netSettled) > 0.01 && (
+              <span>
+                &bull; Settled/Refunded:{" "}
+                <strong className="font-mono text-slate-200">
+                  {formatRupees(Math.abs(pair.netSettled))}
+                </strong>
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="shrink-0">
+          {remaining > 0.01 ? (
+            <span className="inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 font-mono text-xs font-bold text-amber-300">
+              {formatRupees(remaining)} adv left with {pair.to}
+            </span>
+          ) : remaining < -0.01 ? (
+            <span className="inline-flex items-center rounded-full border border-rose-500/40 bg-rose-500/15 px-3 py-1 font-mono text-xs font-bold text-rose-300">
+              Adv used • {pair.from} owes {formatRupees(Math.abs(remaining))}
+            </span>
+          ) : (
+            <span className="inline-flex items-center rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 font-mono text-xs font-bold text-emerald-300">
+              ₹0 • Fully adjusted
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-950 pb-20 text-slate-100">
@@ -874,22 +1126,58 @@ export default function TripSplitApp() {
           </div>
         )}
 
-        {/* Section 3: Add Expense Card (Admin Only) */}
+        {/* Section 3: Add Expense / Advance Card (Admin Only) */}
         {isAdmin ? (
           <section className="rounded-2xl border border-slate-800 bg-slate-900 p-4 shadow-lg sm:p-5">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-emerald-400" />
                 <h2 className="text-sm font-bold uppercase tracking-wide text-slate-200">
-                  Add Trip Expense
+                  {entryMode === "expense"
+                    ? "Add Trip Expense"
+                    : "Record Advance / Pre-Payment"}
                 </h2>
               </div>
-              <span className="text-[11px] font-medium text-emerald-400">
-                Option A: Whole-Rupee Split → Surplus to Jar
-              </span>
+
+              <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEntryMode("expense");
+                    setBannerError(null);
+                  }}
+                  className={`rounded-lg px-2.5 py-1 transition ${
+                    entryMode === "expense"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Add Expense
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEntryMode("advance");
+                    setBannerError(null);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 transition ${
+                    entryMode === "advance"
+                      ? "bg-amber-500/20 text-amber-300"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  <HandCoins className="h-3.5 w-3.5" />
+                  Advance / Pre-Pay
+                </button>
+              </div>
             </div>
 
-            <form onSubmit={(e) => void handleAddExpense(e)} className="space-y-4">
+            {entryMode === "expense" ? (
+            <>
+              <div className="mb-2 text-[11px] font-medium text-emerald-400">
+                Option A: Whole-Rupee Split → Surplus to Jar
+              </div>
+              <form onSubmit={(e) => void handleAddExpense(e)} className="space-y-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="sm:col-span-2">
                   <label className="mb-1 block text-xs font-medium text-slate-400">
@@ -1065,6 +1353,130 @@ export default function TripSplitApp() {
                 </button>
               </div>
             </form>
+            </>
+            ) : (
+            <form onSubmit={(e) => void handleAddAdvance(e)} className="space-y-4">
+              <p className="text-xs text-slate-400">
+                Friend paying money beforehand? Future expenses paid by the
+                receiver will automatically cut from this advance first — later
+                they only pay the extra (if needed).
+              </p>
+
+              {renderAdvancePartyPicker({
+                label: "Which Friend Paid (From)",
+                selected: advFrom,
+                otherSelected: useCustomAdvTo ? "" : advTo,
+                onSelectMember: (member) => {
+                  setAdvFrom(member);
+                  if (!useCustomAdvTo && advTo === member) {
+                    setAdvTo(member === "Rijul" ? "Debajit" : "Rijul");
+                  }
+                },
+                useCustom: useCustomAdvFrom,
+                onToggleCustom: () => {
+                  setUseCustomAdvFrom((v) => !v);
+                  if (useCustomAdvFrom) setCustomAdvFromName("");
+                },
+                customValue: customAdvFromName,
+                onChangeCustom: setCustomAdvFromName,
+                placeholder: "Type friend's name who paid...",
+                activeClass:
+                  "border-amber-500 bg-amber-500/20 text-amber-200",
+              })}
+
+              {renderAdvancePartyPicker({
+                label: "Paid To Whom (Receiver / Holder)",
+                selected: advTo,
+                otherSelected: useCustomAdvFrom ? "" : advFrom,
+                onSelectMember: (member) => {
+                  setAdvTo(member);
+                  if (!useCustomAdvFrom && advFrom === member) {
+                    setAdvFrom(member === "Debajit" ? "Rijul" : "Debajit");
+                  }
+                },
+                useCustom: useCustomAdvTo,
+                onToggleCustom: () => {
+                  setUseCustomAdvTo((v) => !v);
+                  if (useCustomAdvTo) setCustomAdvToName("");
+                },
+                customValue: customAdvToName,
+                onChangeCustom: setCustomAdvToName,
+                placeholder: "Type receiver's name...",
+                activeClass:
+                  "border-emerald-500 bg-emerald-500/20 text-emerald-300",
+              })}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-400">
+                    How Many Rupees (₹)
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min="1"
+                    step="0.01"
+                    inputMode="decimal"
+                    value={advAmountInput}
+                    onChange={(e) => setAdvAmountInput(e.target.value)}
+                    placeholder="2000"
+                    className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3.5 py-2.5 text-sm font-semibold text-white placeholder:text-slate-600 focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium text-slate-400">
+                    Note (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={advNote}
+                    onChange={(e) => setAdvNote(e.target.value)}
+                    placeholder="e.g., Before trip advance via GPay / Cash"
+                    className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-600 focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-3 border-t border-slate-800 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="text-xs text-slate-300">
+                  {effectiveAdvFrom &&
+                  effectiveAdvTo &&
+                  parseFloat(advAmountInput) > 0 ? (
+                    <span>
+                      <strong className="text-amber-300">
+                        {effectiveAdvFrom}
+                      </strong>{" "}
+                      gives{" "}
+                      <strong className="text-emerald-300">
+                        {effectiveAdvTo}
+                      </strong>{" "}
+                      <strong className="font-mono text-white">
+                        {formatRupees(round2(parseFloat(advAmountInput)))}
+                      </strong>{" "}
+                      beforehand — bills paid by{" "}
+                      <strong className="text-slate-100">
+                        {effectiveAdvTo}
+                      </strong>{" "}
+                      will cut from this first.
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">
+                      Select sender, receiver &amp; amount to record advance
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingAdvance}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+                >
+                  <HandCoins className="h-4 w-4" />
+                  {savingAdvance ? "Saving..." : "Save Advance"}
+                </button>
+              </div>
+            </form>
+            )}
           </section>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-xs text-slate-300">
@@ -1163,6 +1575,13 @@ export default function TripSplitApp() {
                         const groupTotal = round2(
                           list.reduce((acc, tx) => acc + tx.amount, 0)
                         );
+                        const advRefundCount = list.filter((tx) =>
+                          isUnusedAdvanceTransfer(tx.from, tx.to)
+                        ).length;
+                        const allAdvRefunds =
+                          advRefundCount > 0 && advRefundCount === list.length;
+                        const someAdvRefunds =
+                          advRefundCount > 0 && advRefundCount < list.length;
                         return (
                           <div
                             key={creditor}
@@ -1170,7 +1589,7 @@ export default function TripSplitApp() {
                           >
                             <div className="mb-2 flex items-center justify-between gap-2 text-xs">
                               <span className="font-bold text-slate-200">
-                                Collect for{" "}
+                                {allAdvRefunds ? "Unused advance held for " : someAdvRefunds ? "Bills & advance for " : "Collect for "}
                                 <button
                                   type="button"
                                   onClick={() => setActiveTab(creditor)}
@@ -1178,7 +1597,7 @@ export default function TripSplitApp() {
                                 >
                                   {creditor}
                                 </button>
-                                &apos;s bills
+                                {!allAdvRefunds && !someAdvRefunds ? "'s bills" : ""}
                               </span>
                               <span className="font-mono font-bold text-emerald-300">
                                 Total {formatRupees(groupTotal)}
@@ -1244,6 +1663,32 @@ export default function TripSplitApp() {
               )}
             </section>
 
+            {/* Pre-Trip Advances Tracker (shown only when advances exist) */}
+            {tripState.hasAnyAdvances && (
+              <section className="rounded-2xl border border-amber-500/30 bg-slate-900 p-4 sm:p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-amber-300">
+                      <HandCoins className="h-4 w-4 text-amber-400" />
+                      Pre-Trip Advances &amp; Remaining Credit
+                    </h2>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Expenses paid by the receiver deduct from these advances first. Switch to Minimum UPI above if someone else pays and you want cross-debts merged.
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-bold text-amber-300">
+                    {tripState.advancePairs.length}{" "}
+                    {tripState.advancePairs.length === 1 ? "friend" : "friends"}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {tripState.advancePairs.map((pair) =>
+                    renderAdvancePairCard(pair)
+                  )}
+                </div>
+              </section>
+            )}
+
             {/* All Members Net Snapshot */}
             <section className="rounded-2xl border border-slate-800 bg-slate-900 p-4 sm:p-5">
               <h2 className="mb-3 text-sm font-bold uppercase tracking-wide text-slate-200">
@@ -1253,6 +1698,11 @@ export default function TripSplitApp() {
                 {tripState.allPeople.map((name) => {
                   const s = tripState.summariesByPerson[name];
                   const net = s ? s.netBalance : 0;
+                  const netAdvHeld = s
+                    ? round2(s.advancesReceived - s.advancesGiven)
+                    : 0;
+                  const isPureAdvanceHolder =
+                    net < -0.01 && netAdvHeld >= Math.abs(net) - 0.01;
                   const billIn = round2(
                     tripState.pairwiseTransfers
                       .filter((t) => t.to === name)
@@ -1281,10 +1731,20 @@ export default function TripSplitApp() {
                       <div className="mt-0.5 text-[10px] text-slate-500">
                         Share: {formatRupees(s.totalChargedShare)}
                       </div>
+                      {(s.advancesGiven > 0.01 ||
+                        s.advancesReceived > 0.01) && (
+                        <div className="mt-0.5 text-[10px] font-medium text-amber-300/90">
+                          {s.advancesGiven > 0.01
+                            ? `Adv: +${formatRupees(s.advancesGiven)}`
+                            : `Adv Held: ${formatRupees(s.advancesReceived)}`}
+                        </div>
+                      )}
                       <div
                         className={`mt-1.5 font-mono text-base font-bold ${
                           net > 0.01
                             ? "text-emerald-400"
+                            : isPureAdvanceHolder
+                            ? "text-amber-300"
                             : net < -0.01
                             ? "text-rose-400"
                             : "text-slate-400"
@@ -1292,6 +1752,8 @@ export default function TripSplitApp() {
                       >
                         {net > 0.01
                           ? `Gets ${formatRupees(net)}`
+                          : isPureAdvanceHolder
+                          ? `Holds Adv ${formatRupees(Math.abs(net))}`
                           : net < -0.01
                           ? `Owes ${formatRupees(Math.abs(net))}`
                           : "₹0 Settled"}
@@ -1339,6 +1801,10 @@ export default function TripSplitApp() {
                       exp.amount,
                       exp.split_between.length
                     );
+                    const isAdv = isAdvanceRow(exp);
+                    const advNoteText = isAdv
+                      ? getAdvanceNote(exp.description)
+                      : null;
                     return (
                       <div
                         key={exp.id}
@@ -1350,18 +1816,33 @@ export default function TripSplitApp() {
                               #{roundNo}
                             </span>
                             <span className="text-sm font-semibold text-white">
-                              {exp.is_settlement
+                              {isAdv
+                                ? `Advance: ${exp.paid_by} → ${exp.split_between[0]}${
+                                    advNoteText ? ` (${advNoteText})` : ""
+                                  }`
+                                : exp.is_settlement
                                 ? `Settlement: ${exp.paid_by} → ${exp.split_between[0]}`
                                 : exp.description}
                             </span>
-                            {exp.is_settlement && (
-                              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                                SETTLED
+                            {isAdv ? (
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                                ADVANCE
                               </span>
+                            ) : (
+                              exp.is_settlement && (
+                                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                  SETTLED
+                                </span>
+                              )
                             )}
                           </div>
                           <p className="mt-1 text-xs text-slate-400">
-                            {exp.is_settlement ? (
+                            {isAdv ? (
+                              <>
+                                Pre-trip advance held by {exp.split_between[0]}{" "}
+                                &bull; {shortTime(exp.created_at)}
+                              </>
+                            ) : exp.is_settlement ? (
                               <>
                                 Direct settlement &bull; {shortTime(exp.created_at)}
                               </>
@@ -1432,32 +1913,77 @@ export default function TripSplitApp() {
                   <div className="text-xs font-medium text-slate-400">
                     Net Status ({activePersonSummary.name})
                   </div>
-                  <div
-                    className={`mt-1 font-mono text-2xl font-bold ${
-                      activePersonSummary.netBalance > 0.01
-                        ? "text-emerald-400"
-                        : activePersonSummary.netBalance < -0.01
-                        ? "text-rose-400"
-                        : "text-slate-300"
-                    }`}
-                  >
-                    {activePersonSummary.netBalance > 0.01
-                      ? `Gets back ${formatRupees(
-                          activePersonSummary.netBalance
-                        )}`
-                      : activePersonSummary.netBalance < -0.01
-                      ? `Needs to pay ${formatRupees(
-                          Math.abs(activePersonSummary.netBalance)
-                        )}`
-                      : "All settled (₹0)"}
-                  </div>
-                  <div className="mt-1 font-mono text-[11px] text-slate-400">
-                    {formatRupees(activePersonSummary.totalPaidOutOfPocket)}{" "}
-                    paid &minus;{" "}
-                    {formatRupees(activePersonSummary.totalChargedShare)} share
-                  </div>
+                  {(() => {
+                    const net = activePersonSummary.netBalance;
+                    const netAdvHeld = round2(
+                      activePersonSummary.advancesReceived -
+                        activePersonSummary.advancesGiven
+                    );
+                    const pureAdvHold =
+                      net < -0.01 && netAdvHeld >= Math.abs(net) - 0.01;
+                    return (
+                      <>
+                        <div
+                          className={`mt-1 font-mono text-2xl font-bold ${
+                            net > 0.01
+                              ? "text-emerald-400"
+                              : pureAdvHold
+                              ? "text-amber-300"
+                              : net < -0.01
+                              ? "text-rose-400"
+                              : "text-slate-300"
+                          }`}
+                        >
+                          {net > 0.01
+                            ? `Gets back ${formatRupees(net)}`
+                            : pureAdvHold
+                            ? `Holds ${formatRupees(Math.abs(net))} Advance`
+                            : net < -0.01
+                            ? `Needs to pay ${formatRupees(Math.abs(net))}`
+                            : "All settled (₹0)"}
+                        </div>
+                        <div className="mt-1 font-mono text-[11px] text-slate-400">
+                          {formatRupees(activePersonSummary.totalPaidOutOfPocket)}{" "}
+                          bills &minus;{" "}
+                          {formatRupees(activePersonSummary.totalChargedShare)}{" "}
+                          share
+                          {activePersonSummary.advancesGiven > 0.01 &&
+                            ` + ${formatRupees(activePersonSummary.advancesGiven)} adv`}
+                          {activePersonSummary.advancesReceived > 0.01 &&
+                            ` − ${formatRupees(activePersonSummary.advancesReceived)} adv held`}
+                          {activePersonSummary.settlementsPaid > 0.01 &&
+                            ` + ${formatRupees(activePersonSummary.settlementsPaid)} settled`}
+                          {activePersonSummary.settlementsReceived > 0.01 &&
+                            ` − ${formatRupees(activePersonSummary.settlementsReceived)} settled recv`}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </section>
+
+              {/* Pre-Trip Advances for this Person (only shown if involved in an advance) */}
+              {(() => {
+                const relevantAdvances = tripState.advancePairs.filter(
+                  (p) =>
+                    p.from === activePersonSummary.name ||
+                    p.to === activePersonSummary.name
+                );
+                if (relevantAdvances.length === 0) return null;
+                return (
+                  <section className="rounded-2xl border border-amber-500/30 bg-slate-900 p-4 sm:p-5">
+                    <h2 className="mb-2.5 flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-amber-300">
+                      <HandCoins className="h-4 w-4 text-amber-400" />
+                      Advance Balance ({activePersonSummary.name})
+                    </h2>
+                    <div className="space-y-2">
+                      {relevantAdvances.map((pair) =>
+                        renderAdvancePairCard(pair)
+                      )}
+                    </div>
+                  </section>
+                );
+              })()}
 
               {/* Direct Action List for this Person */}
               <section className="rounded-2xl border border-slate-800 bg-slate-900 p-4 sm:p-5">
@@ -1689,7 +2215,11 @@ export default function TripSplitApp() {
                   </p>
                 ) : (
                   <div className="space-y-2.5">
-                    {activePersonSummary.auditHistory.map((item) => (
+                    {activePersonSummary.auditHistory.map((item) => {
+                      const advNoteText = item.isAdvance
+                        ? getAdvanceNote(item.expense.description)
+                        : null;
+                      return (
                       <div
                         key={item.expense.id}
                         className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5"
@@ -1701,12 +2231,22 @@ export default function TripSplitApp() {
                                 Round #{item.roundNumber}
                               </span>
                               <span className="text-sm font-bold text-white">
-                                {item.expense.is_settlement
+                                {item.isAdvance
+                                  ? `Advance (${item.expense.paid_by} → ${item.expense.split_between[0]})${
+                                      advNoteText ? ` — ${advNoteText}` : ""
+                                    }`
+                                  : item.expense.is_settlement
                                   ? `Settlement (${item.expense.paid_by} → ${item.expense.split_between[0]})`
                                   : item.expense.description}
                               </span>
                               {item.autoOffsetNote && (
-                                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                <span
+                                  className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                    item.isAdvance
+                                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                                      : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  }`}
+                                >
                                   {item.autoOffsetNote}
                                 </span>
                               )}
@@ -1716,7 +2256,9 @@ export default function TripSplitApp() {
                               <strong className="text-slate-200">
                                 {item.expense.paid_by}
                               </strong>{" "}
-                              &bull; Bill: {formatRupees(item.expense.amount)} &bull;{" "}
+                              &bull;{" "}
+                              {item.isAdvance ? "Advance" : "Bill"}:{" "}
+                              {formatRupees(item.expense.amount)} &bull;{" "}
                               {shortTime(item.expense.created_at)}
                             </div>
                           </div>
@@ -1739,7 +2281,7 @@ export default function TripSplitApp() {
                         <div className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-800/80 pt-2.5 text-xs sm:grid-cols-4">
                           <div>
                             <span className="block text-[10px] uppercase text-slate-500">
-                              Paid
+                              {item.isAdvance ? "Adv Paid" : "Paid"}
                             </span>
                             <span className="font-mono font-semibold text-slate-200">
                               {formatRupees(item.paidOutOfPocket)}
@@ -1747,7 +2289,11 @@ export default function TripSplitApp() {
                           </div>
                           <div>
                             <span className="block text-[10px] uppercase text-slate-500">
-                              Share
+                              {item.isAdvance
+                                ? "Adv Recv"
+                                : item.expense.is_settlement
+                                ? "Settled Recv"
+                                : "Share"}
                             </span>
                             <span className="font-mono font-semibold text-slate-300">
                               {formatRupees(item.perPersonShare)}
@@ -1790,7 +2336,8 @@ export default function TripSplitApp() {
                           </div>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
