@@ -117,11 +117,17 @@ export default function TripSplitApp() {
             }}
             customPayerName={actions.customPayerName}
             onChangeCustomPayerName={actions.setCustomPayerName}
-            selectedSplit={actions.selectedSplit}
+            selectedSplit={actions.effectiveSelectedSplit}
             splitChipCandidates={actions.splitChipCandidates}
+            useCustomSplit={actions.useCustomSplit}
+            onToggleCustomSplit={actions.toggleCustomSplit}
+            customSplitInput={actions.customSplitInput}
+            onChangeCustomSplitInput={actions.setCustomSplitInput}
+            onAddCustomSplitNames={actions.handleAddCustomSplitNames}
+            pendingCustomSplitNames={actions.pendingCustomSplitNames}
             onApplyPreset={actions.applyPreset}
             onSelectAllMembers={() => actions.setSelectedSplit([...sync.allMembers])}
-            onClearSplit={() => actions.setSelectedSplit([])}
+            onClearSplit={actions.clearSplitSelection}
             onToggleSplitMember={actions.toggleMemberInSplit}
             livePreview={actions.livePreview}
             savingExpense={actions.savingExpense}

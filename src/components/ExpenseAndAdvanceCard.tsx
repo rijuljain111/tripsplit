@@ -30,6 +30,12 @@ export function ExpenseAndAdvanceCard({
   onChangeCustomPayerName,
   selectedSplit,
   splitChipCandidates,
+  useCustomSplit,
+  onToggleCustomSplit,
+  customSplitInput,
+  onChangeCustomSplitInput,
+  onAddCustomSplitNames,
+  pendingCustomSplitNames,
   onApplyPreset,
   onSelectAllMembers,
   onClearSplit,
@@ -76,6 +82,12 @@ export function ExpenseAndAdvanceCard({
   onChangeCustomPayerName: (val: string) => void;
   selectedSplit: string[];
   splitChipCandidates: string[];
+  useCustomSplit: boolean;
+  onToggleCustomSplit: () => void;
+  customSplitInput: string;
+  onChangeCustomSplitInput: (val: string) => void;
+  onAddCustomSplitNames: () => void;
+  pendingCustomSplitNames: string[];
   onApplyPreset: (presetId: string) => void;
   onSelectAllMembers: () => void;
   onClearSplit: () => void;
@@ -251,39 +263,94 @@ export function ExpenseAndAdvanceCard({
                 <label className="text-xs font-medium text-slate-400">
                   Split Among ({selectedSplit.length} selected)
                 </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {presets.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => onApplyPreset(preset.id)}
-                      className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                    >
-                      {preset.label.split(" (")[0]}
-                    </button>
-                  ))}
-                  {hasExtraFriends && (
-                    <button
-                      type="button"
-                      onClick={onSelectAllMembers}
-                      className="rounded-lg border border-indigo-500/50 bg-indigo-500/20 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/30"
-                    >
-                      All ({allMembers.length})
-                    </button>
-                  )}
+                <button
+                  type="button"
+                  onClick={onToggleCustomSplit}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-400 hover:text-sky-300"
+                >
+                  <UserPlus className="h-3 w-3" />
+                  {useCustomSplit
+                    ? "Close random person"
+                    : "Other / Random person"}
+                </button>
+              </div>
+
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                {presets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onApplyPreset(preset.id)}
+                    className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                  >
+                    {preset.label.split(" (")[0]}
+                  </button>
+                ))}
+                {hasExtraFriends && (
                   <button
                     type="button"
-                    onClick={onClearSplit}
-                    className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-400 hover:text-rose-400"
+                    onClick={onSelectAllMembers}
+                    className="rounded-lg border border-indigo-500/50 bg-indigo-500/20 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/30"
                   >
-                    Clear
+                    All ({allMembers.length})
                   </button>
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={onClearSplit}
+                  className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-400 hover:text-rose-400"
+                >
+                  Clear
+                </button>
               </div>
+
+              {useCustomSplit && (
+                <div className="mb-2.5 space-y-1.5 rounded-xl border border-sky-500/35 bg-slate-950/80 p-2.5">
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      value={customSplitInput}
+                      onChange={(e) => onChangeCustomSplitInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          onAddCustomSplitNames();
+                        }
+                      }}
+                      placeholder="Type random person(s), e.g., Karan or Karan, Diya..."
+                      className="flex-1 rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={onAddCustomSplitNames}
+                      className="inline-flex items-center justify-center gap-1 rounded-xl bg-sky-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add to Split
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {pendingCustomSplitNames.length > 0 ? (
+                      <span>
+                        Included in this split:{" "}
+                        <strong className="text-sky-300">
+                          {pendingCustomSplitNames.join(", ")}
+                        </strong>
+                      </span>
+                    ) : (
+                      <span>
+                        One-off person for this bill only (no permanent tab saved
+                        until billed).
+                      </span>
+                    )}
+                  </p>
+                </div>
+              )}
 
               <div className="flex flex-wrap gap-1.5">
                 {splitChipCandidates.map((member) => {
                   const checked = selectedSplit.includes(member);
+                  const isRandomChip = !allMembers.includes(member);
                   return (
                     <button
                       key={member}
@@ -300,7 +367,12 @@ export function ExpenseAndAdvanceCard({
                           checked ? "bg-sky-400" : "bg-slate-700"
                         }`}
                       />
-                      {member}
+                      <span>{member}</span>
+                      {isRandomChip && (
+                        <span className="rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-bold uppercase text-sky-300">
+                          Random
+                        </span>
+                      )}
                     </button>
                   );
                 })}

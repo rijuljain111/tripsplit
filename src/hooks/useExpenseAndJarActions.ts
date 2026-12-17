@@ -23,6 +23,27 @@ import {
 } from "@/types/tripsplit";
 import type { Session } from "@supabase/supabase-js";
 
+function resolveCustomSplitNames(rawText: string, knownPool: string[]): string[] {
+  const byLower = new Map<string, string>();
+  for (const member of knownPool) {
+    const clean = member.trim();
+    if (clean) byLower.set(clean.toLowerCase(), clean);
+  }
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const part of rawText.split(/[\n,]+/)) {
+    const clean = part.trim();
+    if (!clean || clean.toLowerCase() === "all") continue;
+    const canonical = byLower.get(clean.toLowerCase()) ?? clean;
+    const key = canonical.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      resolved.push(canonical);
+    }
+  }
+  return resolved;
+}
+
 /** Manages Add Expense, Record Advance, Settle/Delete, and Private Savings Jar forms & mutations. */
 export function useExpenseAndJarActions(params: {
   isAdmin: boolean;
@@ -58,6 +79,9 @@ export function useExpenseAndJarActions(params: {
   const [selectedSplit, setSelectedSplit] = useState<string[]>(
     DEFAULT_PRESETS[0].members
   );
+  const [useCustomSplit, setUseCustomSplit] = useState<boolean>(false);
+  const [customSplitInput, setCustomSplitInput] = useState<string>("");
+  const [adHocSplitNames, setAdHocSplitNames] = useState<string[]>([]);
   const [savingExpense, setSavingExpense] = useState<boolean>(false);
 
   const [advFrom, setAdvFrom] = useState<string>("Debajit");
@@ -93,10 +117,39 @@ export function useExpenseAndJarActions(params: {
     [useCustomAdvTo, customAdvToName, advTo]
   );
 
+  const pendingCustomSplitNames = useMemo(() => {
+    if (!useCustomSplit || !customSplitInput.trim()) return [];
+    return resolveCustomSplitNames(customSplitInput, [
+      ...allMembers,
+      ...adHocSplitNames,
+      ...(useCustomPayer && effectivePaidBy ? [effectivePaidBy] : []),
+    ]);
+  }, [
+    useCustomSplit,
+    customSplitInput,
+    allMembers,
+    adHocSplitNames,
+    useCustomPayer,
+    effectivePaidBy,
+  ]);
+
+  const effectiveSelectedSplit = useMemo(() => {
+    const seen = new Set(selectedSplit.map((m) => m.toLowerCase()));
+    const merged = [...selectedSplit];
+    for (const name of pendingCustomSplitNames) {
+      const key = name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(name);
+      }
+    }
+    return merged;
+  }, [selectedSplit, pendingCustomSplitNames]);
+
   const livePreview = useMemo(() => {
     const parsedAmt = parseFloat(amountInput);
-    return computeSplitPreview(parsedAmt, selectedSplit.length);
-  }, [amountInput, selectedSplit.length]);
+    return computeSplitPreview(parsedAmt, effectiveSelectedSplit.length);
+  }, [amountInput, effectiveSelectedSplit.length]);
 
   const totalSavingsBalance = useMemo(
     () =>
@@ -105,13 +158,22 @@ export function useExpenseAndJarActions(params: {
   );
 
   const splitChipCandidates = useMemo(() => {
-    const base = [...allMembers];
-    const extra = effectivePaidBy.trim();
-    if (extra && !base.includes(extra) && useCustomPayer) {
-      return [...base, extra];
-    }
-    return base;
-  }, [allMembers, effectivePaidBy, useCustomPayer]);
+    const seen = new Set<string>();
+    const merged: string[] = [];
+    const pushUnique = (name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        merged.push(clean);
+      }
+    };
+    for (const member of allMembers) pushUnique(member);
+    if (useCustomPayer && effectivePaidBy.trim()) pushUnique(effectivePaidBy);
+    for (const adHoc of adHocSplitNames) pushUnique(adHoc);
+    return merged;
+  }, [allMembers, effectivePaidBy, useCustomPayer, adHocSplitNames]);
 
   const jarDivisor =
     extraFriends.length > 0 && jarSplitMode === "all"
@@ -138,6 +200,62 @@ export function useExpenseAndJarActions(params: {
     );
   }
 
+  function toggleCustomSplit() {
+    setUseCustomSplit((prev) => {
+      if (prev) setCustomSplitInput("");
+      return !prev;
+    });
+  }
+
+  function clearSplitSelection() {
+    setSelectedSplit([]);
+    setAdHocSplitNames([]);
+    setCustomSplitInput("");
+  }
+
+  function handleAddCustomSplitNames() {
+    if (!isAdmin) return;
+    const added = resolveCustomSplitNames(customSplitInput, [
+      ...allMembers,
+      ...adHocSplitNames,
+      ...(useCustomPayer && effectivePaidBy ? [effectivePaidBy] : []),
+    ]);
+    if (added.length === 0) {
+      setBannerError(
+        "Type 1 or more person names to split with (e.g., Karan, Diya)."
+      );
+      return;
+    }
+
+    setBannerError(null);
+    const knownLower = new Set(allMembers.map((m) => m.toLowerCase()));
+    setAdHocSplitNames((prev) => {
+      const seen = new Set(prev.map((m) => m.toLowerCase()));
+      const next = [...prev];
+      for (const name of added) {
+        const lower = name.toLowerCase();
+        if (!knownLower.has(lower) && !seen.has(lower)) {
+          seen.add(lower);
+          next.push(name);
+        }
+      }
+      return next;
+    });
+    setSelectedSplit((prev) => {
+      const seen = new Set(prev.map((m) => m.toLowerCase()));
+      const next = [...prev];
+      for (const name of added) {
+        const lower = name.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          next.push(name);
+        }
+      }
+      return next;
+    });
+    setCustomSplitInput("");
+  }
+
   async function handleAddExpense(e: React.FormEvent) {
     e.preventDefault();
     if (!isAdmin || savingExpense) return;
@@ -158,8 +276,8 @@ export function useExpenseAndJarActions(params: {
       setBannerError("Select or enter who paid.");
       return;
     }
-    if (selectedSplit.length === 0) {
-      setBannerError("Select at least 1 friend to split among.");
+    if (effectiveSelectedSplit.length === 0) {
+      setBannerError("Select or enter at least 1 person to split among.");
       return;
     }
 
@@ -171,7 +289,7 @@ export function useExpenseAndJarActions(params: {
         description: cleanDesc,
         amount: numericAmt,
         paidBy: cleanPayer,
-        splitBetween: selectedSplit,
+        splitBetween: effectiveSelectedSplit,
       });
       if (recordedJar) {
         await loadAdminSavings(session);
@@ -185,6 +303,15 @@ export function useExpenseAndJarActions(params: {
         setUseCustomPayer(false);
         setPaidBy("Rijul");
       }
+      if (adHocSplitNames.length > 0 || pendingCustomSplitNames.length > 0) {
+        const regularLower = new Set(allMembers.map((m) => m.toLowerCase()));
+        setSelectedSplit((prev) =>
+          prev.filter((m) => regularLower.has(m.toLowerCase()))
+        );
+        setAdHocSplitNames([]);
+      }
+      setCustomSplitInput("");
+      setUseCustomSplit(false);
       notify(
         splitInfo.surplusForSavings > 0
           ? `Saved! ${formatRupees(
@@ -401,8 +528,13 @@ export function useExpenseAndJarActions(params: {
     customPayerName,
     setCustomPayerName,
     selectedSplit,
+    effectiveSelectedSplit,
     setSelectedSplit,
     splitChipCandidates,
+    useCustomSplit,
+    customSplitInput,
+    setCustomSplitInput,
+    pendingCustomSplitNames,
     livePreview,
     savingExpense,
     advFrom,
@@ -441,6 +573,9 @@ export function useExpenseAndJarActions(params: {
     leftoverJarRupees,
     applyPreset,
     toggleMemberInSplit,
+    toggleCustomSplit,
+    handleAddCustomSplitNames,
+    clearSplitSelection,
     handleAddExpense,
     handleAddAdvance,
     handleSettleTransfer,
