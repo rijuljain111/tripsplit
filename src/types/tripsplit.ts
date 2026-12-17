@@ -9,6 +9,8 @@ export const CORE_MEMBERS = [
   "Arsh",
 ] as const;
 
+export const EXTRA_FRIENDS_ROW_ID = "extra_friends";
+
 export type CoreMember = (typeof CORE_MEMBERS)[number];
 
 export interface ExpenseRow {

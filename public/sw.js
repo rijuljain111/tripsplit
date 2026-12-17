@@ -1,3 +1,4 @@
+// TripSplit PWA Service Worker v2
 self.addEventListener("install", () => {
   self.skipWaiting();
 });

@@ -128,7 +128,10 @@ function buildOffsetNote(
   return null;
 }
 
-export function computeTripState(expenses: ExpenseRow[]): TripComputation {
+export function computeTripState(
+  expenses: ExpenseRow[],
+  extraMembers: string[] = []
+): TripComputation {
   const chronologicalExpenses = [...expenses].sort((a, b) => {
     const tA = Date.parse(a.created_at) || 0;
     const tB = Date.parse(b.created_at) || 0;
@@ -138,8 +141,12 @@ export function computeTripState(expenses: ExpenseRow[]): TripComputation {
 
   const newestFirstExpenses = [...chronologicalExpenses].reverse();
 
-  // Preserve the 8 core friends first, then append any custom guest payers cleanly
+  // Preserve the 8 core friends first, then dynamic extra friends, then any legacy custom names from bills
   const peopleSet = new Set<string>(CORE_MEMBERS);
+  for (const extra of extraMembers) {
+    const clean = extra?.trim();
+    if (clean) peopleSet.add(clean);
+  }
   for (const exp of chronologicalExpenses) {
     if (exp.paid_by?.trim()) peopleSet.add(exp.paid_by.trim());
     for (const m of exp.split_between || []) {
